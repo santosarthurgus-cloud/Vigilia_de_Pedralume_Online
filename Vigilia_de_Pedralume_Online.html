@@ -233,13 +233,18 @@ const _m=new THREE.Matrix4(),_q=new THREE.Quaternion(),_e=new THREE.Euler(),_v=n
 function put(geo,mat,x=0,y=0,z=0,o={}){_e.set(o.rx||0,o.ry||0,o.rz||0);_q.setFromEuler(_e);const s=o.s;if(typeof s==='number')_s.set(s,s,s);else if(s)_s.set(s[0],s[1],s[2]);else _s.set(1,1,1);
  _m.compose(_v.set(x,y,z),_q,_s);const m=BASE.clone().multiply(_m);let b=BATCH.get(mat);if(!b){b=[];BATCH.set(mat,b)}b.push([geo,m])}
 function at(x,y,z,ry,fn){const old=BASE;BASE=old.clone().multiply(new THREE.Matrix4().compose(new THREE.Vector3(x,y,z),new THREE.Quaternion().setFromEuler(new THREE.Euler(0,ry||0,0)),new THREE.Vector3(1,1,1)));fn();BASE=old}
+const CHK=40;
 function finalizeBatches(){const out=new THREE.Group();
- for(const [mat,list] of BATCH){let vc=0,ic=0;const gs=list.map(([g,m])=>{const c=g.clone();c.applyMatrix4(m);vc+=c.attributes.position.count;ic+=c.index?c.index.count:c.attributes.position.count;return c});
+ for(const [mat,all] of BATCH){
+  const cells=new Map();
+  for(const it of all){const e=it[1].elements,k=Math.floor(e[12]/CHK)+','+Math.floor(e[14]/CHK);let a=cells.get(k);if(!a){a=[];cells.set(k,a)}a.push(it)}
+  for(const [,list] of cells){let vc=0,ic=0;const gs=list.map(([g,m])=>{const c=g.clone();c.applyMatrix4(m);vc+=c.attributes.position.count;ic+=c.index?c.index.count:c.attributes.position.count;return c});
   const P=new Float32Array(vc*3),N=new Float32Array(vc*3),U=new Float32Array(vc*2),I=new Uint32Array(ic);let vo=0,io=0;
   for(const c of gs){const n=c.attributes.position.count;P.set(c.attributes.position.array,vo*3);N.set(c.attributes.normal.array,vo*3);if(c.attributes.uv)U.set(c.attributes.uv.array,vo*2);
    if(c.index){const a=c.index.array;for(let i=0;i<a.length;i++)I[io++]=a[i]+vo}else for(let i=0;i<n;i++)I[io++]=vo+i;vo+=n;c.dispose()}
   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.BufferAttribute(P,3));g.setAttribute('normal',new THREE.BufferAttribute(N,3));g.setAttribute('uv',new THREE.BufferAttribute(U,2));g.setIndex(new THREE.BufferAttribute(I,1));
-  const m=new THREE.Mesh(g,mat);m.castShadow=!mat.userData.noShadow&&!(mat instanceof THREE.MeshBasicMaterial);m.receiveShadow=true;out.add(m)}
+  g.computeBoundingSphere();
+  const m=new THREE.Mesh(g,mat);m.castShadow=!mat.userData.noShadow&&!(mat instanceof THREE.MeshBasicMaterial);m.receiveShadow=true;m.frustumCulled=true;out.add(m)}}
  BATCH.clear();return out}
 
 /* ===== Colisão (círculos e caixas, grade espacial) ===== */
@@ -305,24 +310,48 @@ function ribbon(pts,width,lift,vscale){const cur=new THREE.CatmullRomCurve3(pts.
   if(i>0){const k=i*2;idx.push(k-2,k-1,k,k-1,k+1,k)}}
  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));g.setIndex(idx);g.computeVertexNormals();
  const m=new THREE.Mesh(g,M('path',0xffffff,{r:1}).clone());m.material.transparent=true;m.material.depthWrite=false;m.material.polygonOffset=true;m.material.polygonOffsetFactor=-2;m.material.polygonOffsetUnits=-2;m.receiveShadow=true;m.renderOrder=1;WORLDG.add(m);return P}
+const TERR=[];
 function buildTerrain(){
- const S=380,N=190,g=new THREE.PlaneGeometry(S,S,N,N);g.rotateX(-Math.PI/2);const p=g.attributes.position,col=new Float32Array(p.count*3);
+ const S=380,N=192,g=new THREE.PlaneGeometry(S,S,N,N);g.rotateX(-Math.PI/2);const p=g.attributes.position,col=new Float32Array(p.count*3);
  for(let i=0;i<p.count;i++){const x=p.getX(i),z=p.getZ(i);p.setY(i,terrainH(x,z));const n=fbm(x*.05+4,z*.05+9),e=Math.max(Math.abs(x),Math.abs(z)),rim=smooth(WORLD-8,WORLD+22,e);
   const r=lerp(lerp(.5,.95,n),.62,rim),gg=lerp(lerp(.72,1.12,n),.64,rim),b=lerp(lerp(.5,.82,n),.72,rim);col[i*3]=r*.8;col[i*3+1]=gg*.8;col[i*3+2]=b*.95}
  g.setAttribute('color',new THREE.BufferAttribute(col,3));g.computeVertexNormals();
  const tx=T('grass');tx.repeat.set(95,95);
- const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({map:tx,vertexColors:true,roughness:1}));m.material.userData.tex=tx;MATC.set('terrain',m.material);m.receiveShadow=true;WORLDG.add(m);
+ const tmat=new THREE.MeshStandardMaterial({map:tx,vertexColors:true,roughness:1});tmat.userData.tex=tx;MATC.set('terrain',tmat);
+ /* ladrilhos: cada pedaço do terreno só é desenhado se a câmera olha para ele; "low" usa metade da resolução */
+ const T8=8,Q=N/T8,W1=N+1,pa_=p.array;
+ for(let tj=0;tj<T8;tj++)for(let ti=0;ti<T8;ti++){
+  const mk=st=>{const id=[];for(let iy=tj*Q;iy<(tj+1)*Q;iy+=st)for(let ix=ti*Q;ix<(ti+1)*Q;ix+=st){const a=ix+W1*iy,b=ix+W1*(iy+st),c=(ix+st)+W1*(iy+st),d=(ix+st)+W1*iy;id.push(a,b,d,b,c,d)}return new THREE.BufferAttribute(new Uint16Array(id),1)};
+  const full=mk(1),low=mk(2);
+  const tg=new THREE.BufferGeometry();tg.setAttribute('position',g.attributes.position);tg.setAttribute('normal',g.attributes.normal);tg.setAttribute('uv',g.attributes.uv);tg.setAttribute('color',g.attributes.color);tg.setIndex(full);
+  let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9,z0=1e9,z1=-1e9;
+  for(let iy=tj*Q;iy<=(tj+1)*Q;iy++)for(let ix=ti*Q;ix<=(ti+1)*Q;ix++){const v=(ix+W1*iy)*3,x=pa_[v],y=pa_[v+1],z=pa_[v+2];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;if(z<z0)z0=z;if(z>z1)z1=z}
+  const cx=(x0+x1)/2,cy=(y0+y1)/2,cz=(z0+z1)/2;tg.boundingSphere=new THREE.Sphere(new THREE.Vector3(cx,cy,cz),Math.hypot(x1-x0,y1-y0,z1-z0)/2+1);
+  const m=new THREE.Mesh(tg,tmat);m.receiveShadow=true;m.frustumCulled=true;m.userData.full=full;m.userData.low=low;TERR.push(m);WORLDG.add(m)}
  for(const pa of PATHS){const P=ribbon(pa,4.2,.07,7);for(const q of P)PATHPTS.push([q.x,q.z])}
  ribbon([[0,-40],[0,0],[0,40]],5.2,.06,7);ribbon([[-33,0],[0,0],[33,0]],4.2,.06,7);
 }
 /* instâncias (árvores, pedras, grama) */
 const INST=[];
-function mkInst(geo,mat,mats,cols,shadow=true){const m=new THREE.InstancedMesh(geo,mat,mats.length);const c=new THREE.Color();
- mats.forEach((mx,i)=>{m.setMatrixAt(i,mx);if(cols){c.set(cols[i]);m.setColorAt(i,c)}});m.instanceMatrix.needsUpdate=true;m.castShadow=shadow;m.receiveShadow=true;m.frustumCulled=false;WORLDG.add(m);return m}
+function mkInst(geo,mat,mats,cols,shadow=true,cell=36){
+ /* divide as instâncias em pedaços por região, cada um com esfera própria: o que a câmera não vê não é desenhado */
+ geo.computeBoundingSphere();const gr=geo.boundingSphere.radius,cells=new Map();
+ mats.forEach((mx,i)=>{const e=mx.elements,k=Math.floor(e[12]/cell)+','+Math.floor(e[14]/cell);let a=cells.get(k);if(!a)cells.set(k,a=[]);a.push(i)});
+ const chunks=[],c=new THREE.Color();let total=0;
+ for(const [,ids] of cells){
+  const g2=new THREE.BufferGeometry();for(const n in geo.attributes)g2.setAttribute(n,geo.attributes[n]);if(geo.index)g2.setIndex(geo.index);
+  const m=new THREE.InstancedMesh(g2,mat,ids.length);
+  let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9,z0=1e9,z1=-1e9,sc=1;
+  ids.forEach((id,j)=>{const mx=mats[id],e=mx.elements;m.setMatrixAt(j,mx);if(cols){c.set(cols[id]);m.setColorAt(j,c)}
+   const x=e[12],y=e[13],z=e[14];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;if(z<z0)z0=z;if(z>z1)z1=z;
+   const s1=Math.max(Math.hypot(e[0],e[1],e[2]),Math.hypot(e[4],e[5],e[6]),Math.hypot(e[8],e[9],e[10]));if(s1>sc)sc=s1});
+  g2.boundingSphere=new THREE.Sphere(new THREE.Vector3((x0+x1)/2,(y0+y1)/2,(z0+z1)/2),Math.hypot(x1-x0,y1-y0,z1-z0)/2+gr*sc+1.5);
+  m.instanceMatrix.needsUpdate=true;m.castShadow=shadow;m.receiveShadow=true;m.frustumCulled=true;WORLDG.add(m);chunks.push(m);total+=ids.length}
+ chunks.total=total;chunks.full=chunks.map(m=>m.count);return chunks}
 const _M=new THREE.Matrix4(),_Q=new THREE.Quaternion(),_E=new THREE.Euler(),_P=new THREE.Vector3(),_S=new THREE.Vector3();
 const mat4=(x,y,z,sx,sy,sz,ry=0)=>{_E.set(0,ry,0);_Q.setFromEuler(_E);return new THREE.Matrix4().compose(_P.set(x,y,z),_Q,_S.set(sx,sy,sz))};
 const hsl=(h,s,l)=>new THREE.Color().setHSL(h/360,s,l);
-let GRASS,FLOWERS=[];
+let GRASS,BUSH,FLOWERS=[];
 function buildVegetation(){
  const trees=[];let tries=0;
  while(trees.length<470&&tries<14000){tries++;const x=rr(-148,148),z=rr(-148,148),e=Math.max(Math.abs(x),Math.abs(z));if(e<VILL+6)continue;
@@ -343,7 +372,7 @@ function buildVegetation(){
  mkInst(blob(1,.22,.8,8,6),M('stone',0xffffff,{r:.95}),rocks,rc);
  /* arbustos */
  const bu=[],bc=[];tries=0;while(bu.length<230&&tries<5000){tries++;const x=rr(-148,148),z=rr(-148,148);if(Math.max(Math.abs(x),Math.abs(z))<VILL+4||pathDist(x,z)<3)continue;const s=rr(.6,1.3);bu.push(mat4(x,terrainH(x,z)+.3*s,z,s*1.2,s*.8,s*1.2,rr(0,TAU)));bc.push(hsl(rr(90,140),rr(.3,.5),rr(.2,.3)))}
- mkInst(blob(.9,.2,.8,8,6),M(null,0xffffff,{r:.95}),bu,bc);
+ BUSH=mkInst(blob(.9,.2,.8,8,6),M(null,0xffffff,{r:.95}),bu,bc);
  /* flores */
  const fs=[],fh=[],fc=[];tries=0;while(fs.length<900&&tries<9000){tries++;const x=rr(-145,145),z=rr(-145,145),e=Math.max(Math.abs(x),Math.abs(z));if(e<VILL+3||fbm(x*.06+80,z*.06+40)<.55||pathDist(x,z)<2.5)continue;const y=terrainH(x,z);fs.push(mat4(x,y+.2,z,1,1,1));fh.push(mat4(x,y+.42,z,1,1,1));fc.push(pick([0xe8e0ff,0xffe08a,0xff9ab8,0x9ab8ff,0xffffff]))}
  FLOWERS=[mkInst(new THREE.CylinderGeometry(.015,.02,.4,4),M(null,0x2d5a2b),fs,null,false),mkInst(new THREE.SphereGeometry(.1,6,5),M(null,0xffffff,{ec:0x222222,e:.2}),fh,fc,false)];
@@ -355,7 +384,7 @@ function buildVegetation(){
  gm.onBeforeCompile=s=>{s.uniforms.uTime=UT;s.vertexShader='uniform float uTime;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n float sw=sin(uTime*1.7+instanceMatrix[3].x*.35+instanceMatrix[3].z*.27)*.16*position.y;transformed.x+=sw;transformed.z+=sw*.6;')};
  tries=0;while(gp.length<17000&&tries<40000){tries++;const x=rr(-140,140),z=rr(-140,140),e=Math.max(Math.abs(x),Math.abs(z));if(e<VILL-1&&rng()<.97)continue;if(pathDist(x,z)<1.9)continue;if(e>VILL-4&&e<VILL+2.5)continue;if(e<VILL&&Math.abs(x)<4)continue;
   const s=rr(.8,1.6);gp.push(mat4(x,terrainH(x,z),z,s,s*rr(.8,1.3),s,rr(0,TAU)));gc.push(hsl(rr(80,125),rr(.4,.6),rr(.5,.85)))}
- GRASS=mkInst(gg,gm,gp,gc,false);GRASS.userData.total=gp.length;
+ GRASS=mkInst(gg,gm,gp,gc,false);
 }
 /* ===== Fogo, fumaça e vaga-lumes ===== */
 const FLAMES=[];const FM1=new THREE.MeshBasicMaterial({color:0xff6a14,transparent:true,opacity:.92,blending:THREE.AdditiveBlending,depthWrite:false});const FM2=new THREE.MeshBasicMaterial({color:0xffd24a,transparent:true,opacity:.95,blending:THREE.AdditiveBlending,depthWrite:false});
@@ -804,7 +833,7 @@ const sfx=n=>{if(AC&&SFX[n])SFX[n]()};
 
 /* ===== Gráficos ===== */
 const PRESETS={
- baixo:{pr:.75,shadows:false,smap:512,ext:30,lights:2,grass:.12,tone:0,far:200,fog:.016,fire:false},
+ baixo:{pr:.7,shadows:false,smap:512,ext:30,lights:1,grass:.06,flowers:0,bush:.35,lod:1,tone:0,far:95,fog:.028,fogc:0x1a2752,fire:false,mini:.25},
  medio:{pr:1,shadows:true,smap:1024,ext:34,lights:3,grass:.45,tone:0,far:320,fog:.012,fire:true},
  alto:{pr:1.5,shadows:true,smap:2048,ext:42,lights:5,grass:.85,tone:1,far:500,fog:.011,fire:true},
  ultra:{pr:2,shadows:true,smap:4096,ext:50,lights:6,grass:1,tone:2,far:700,fog:.0095,fire:true}};
@@ -813,10 +842,14 @@ function applyGfx(){const st=SAVE.settings,P=PRESETS[st.preset]||PRESETS.alto;GF
  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,P.pr));
  const sh=P.shadows&&st.shadows;renderer.shadowMap.enabled=sh;moonLight.castShadow=sh;
  if(moonLight.shadow.mapSize.x!==P.smap){moonLight.shadow.mapSize.set(P.smap,P.smap);if(moonLight.shadow.map){moonLight.shadow.map.dispose();moonLight.shadow.map=null}}
- setShadowExtent(P.ext);camera.far=P.far;camera.updateProjectionMatrix();scene.fog.density=P.fog;
+ setShadowExtent(P.ext);camera.far=P.far;camera.updateProjectionMatrix();scene.fog.density=P.fog;scene.fog.color.set(P.fogc||0x0c1430);
+ SKY.scale.setScalar(Math.min(1,P.far*.9/545));
+ POOL.forEach((l,i)=>{l.visible=i<P.lights});
+ for(const t of TERR)t.geometry.setIndex(P.lod?t.userData.low:t.userData.full);
  renderer.toneMapping=P.tone===0?THREE.NoToneMapping:THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=P.tone===2?1.25:1.1;
  moonLight.intensity=P.tone===2?1.5:P.tone===1?1.35:1.2;hemi.intensity=P.tone?.6:.62;
- if(GRASS)GRASS.count=Math.floor(GRASS.userData.total*P.grass);
+ const setFrac=(ch,f)=>{if(!ch)return;ch.forEach((m,i)=>{m.count=Math.floor(ch.full[i]*f);m.visible=m.count>0})};
+ setFrac(GRASS,P.grass);setFrac(BUSH,P.bush??1);FLOWERS.forEach(ch=>setFrac(ch,P.flowers??1));
  if(FIREFLY)FIREFLY.visible=P.fire&&st.fireflies;
  scene.traverse(o=>{if(o.material){(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>m.needsUpdate=true)}});
  $('#fps').classList.toggle('hide',!st.fps);resize()}
@@ -1351,7 +1384,7 @@ function loop(now){requestAnimationFrame(loop);let dt=Math.min(.05,(now-last)/10
  updateSmoke(dt);updateFireflies(camera.position.x,camera.position.z,time);updateSky(time,dt);
  moonLight.position.set(P.x+MOON_DIR.x*70,MOON_DIR.y*70,P.z+MOON_DIR.z*70);moonLight.target.position.set(P.x,0,P.z);
  updateLights(P.x,P.z,Math.min(GFX.lights,POOL.length),time);
- miniT+=dt;if(miniT>.06&&STATE==='play'){miniT=0;drawMini()}
+ miniT+=dt;if(miniT>(GFX.mini||.06)&&STATE==='play'){miniT=0;drawMini()}
  hudT+=dt;if(hudT>.12){hudT=0;updHUD();if(STATE==='play'){const t=Math.ceil(spawnT);$('#timer').textContent=`Próximo goblin em ${t}s · Abates ${SAVE.kills}`+netHud()}}
  renderer.render(scene,camera)}
 
